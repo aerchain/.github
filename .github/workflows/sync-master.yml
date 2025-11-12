@@ -1,0 +1,136 @@
+name: 🧪 Test Sync via Tag Push (feature/test-master → feature/test-develop)
+
+on:
+  # 🏷️ Trigger whenever a test tag is pushed (simulates real release tag)
+  push:
+    tags:
+      - "test-v*"   # e.g. test-v1.0.0, test-v2.3.1
+
+  # 🧠 Allow manual trigger from Actions tab
+  workflow_dispatch:
+
+jobs:
+  sync-feature:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      # 🧱 Step 1: Checkout repository with full history
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ⚙️ Step 2: Configure Git identity
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      # 🔍 Step 3: Fetch test branches
+      - name: Fetch branches
+        run: git fetch origin feature/test-master feature/test-develop
+
+      # 🧠 Step 4: Check if the branches differ
+      - name: Check for differences
+        id: diff_check
+        run: |
+          if git diff --quiet origin/feature/test-master origin/feature/test-develop; then
+            echo "has_diff=false" >> $GITHUB_OUTPUT
+            echo "✅ No differences found between feature/test-master and feature/test-develop."
+          else
+            echo "has_diff=true" >> $GITHUB_OUTPUT
+            echo "⚠️ Differences found — will create sync PR."
+          fi
+
+      # 🌿 Step 5: Create sync branch if differences exist
+      - name: Create sync branch
+        if: steps.diff_check.outputs.has_diff == 'true'
+        id: create_branch
+        run: |
+          TAG_NAME="${GITHUB_REF#refs/tags/}"  # Extract tag name (e.g., test-v1.0.0)
+          BRANCH_NAME="sync/test-develop-${TAG_NAME}"
+          git checkout -B "$BRANCH_NAME" origin/feature/test-master
+          git push origin "$BRANCH_NAME"
+          echo "branch_name=$BRANCH_NAME" >> $GITHUB_OUTPUT
+          echo "tag_name=$TAG_NAME" >> $GITHUB_OUTPUT
+          echo "✅ Created sync branch: $BRANCH_NAME"
+
+      # 🧑‍💻 Step 6: Create a Pull Request to feature/test-develop
+      - name: Create PR
+        if: steps.diff_check.outputs.has_diff == 'true'
+        id: create_pr
+        env:
+          GH_TOKEN: ${{ secrets.PERSONAL_GITHUB_TOKEN }}
+        run: |
+          BRANCH_NAME=${{ steps.create_branch.outputs.branch_name }}
+          TAG_NAME=${{ steps.create_branch.outputs.tag_name }}
+          REPO=${{ github.repository }}
+
+          PR_URL=$(gh pr create \
+            --title "Sync Test: feature/test-master → feature/test-develop (${TAG_NAME})" \
+            --body "Automated *test* sync PR triggered by tag \`${TAG_NAME}\` in repo \`${REPO}\`.\n\nPlease review and merge manually to simulate develop update." \
+            --base feature/test-develop \
+            --head "$BRANCH_NAME" | grep -Eo 'https://github.com/[^ ]+')
+
+          echo "pr_url=$PR_URL" >> $GITHUB_OUTPUT
+          echo "✅ Created PR: $PR_URL"
+
+      # 💬 Step 7: Send Slack notification when PR created
+      - name: Send Slack Notification (PR Created)
+        if: steps.diff_check.outputs.has_diff == 'true' && steps.create_pr.outputs.pr_url != ''
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          REPO=${{ github.repository }}
+          TAG_NAME=${{ steps.create_branch.outputs.tag_name }}
+          PR_URL=${{ steps.create_pr.outputs.pr_url }}
+          BRANCH_NAME=${{ steps.create_branch.outputs.branch_name }}
+
+          curl -X POST "$SLACK_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d @- <<EOF
+          {
+            "text": "📦 *New Test Sync PR Created for ${REPO}*",
+            "blocks": [
+              {
+                "type": "header",
+                "text": { "type": "plain_text", "text": "📦 Test Sync Triggered by Tag ${TAG_NAME}" }
+              },
+              {
+                "type": "section",
+                "text": { "type": "mrkdwn", "text": "*Branch:* \`${BRANCH_NAME}\`\n*Pull Request:* <${PR_URL}|View PR>" }
+              },
+              {
+                "type": "context",
+                "elements": [
+                  { "type": "mrkdwn", "text": "Triggered by GitHub Actions • Tag: \`${TAG_NAME}\`" }
+                ]
+              }
+            ]
+          }
+          EOF
+
+      # ✅ Step 8: Send Slack Notification if no differences found
+      - name: Send Slack Notification (No Differences)
+        if: steps.diff_check.outputs.has_diff == 'false'
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          TAG_NAME="${GITHUB_REF#refs/tags/}"
+          REPO=${{ github.repository }}
+          curl -X POST "$SLACK_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d @- <<EOF
+          {
+            "text": "✅ *No Sync Needed*",
+            "blocks": [
+              {
+                "type": "section",
+                "text": { "type": "mrkdwn", "text": "*Repository:* ${REPO}\n*Tag:* \`${TAG_NAME}\`\nBranches \`feature/test-master\` and \`feature/test-develop\` are already in sync — no PR created." }
+              }
+            ]
+          }
+          EOF
